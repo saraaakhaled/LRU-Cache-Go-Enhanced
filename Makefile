@@ -1,21 +1,13 @@
-.PHONY: test race vet build demo bench check
-
+.PHONY: test race vet build demo gui
 test:
 	go test ./...
-
 race:
 	go test -race ./...
-
 vet:
 	go vet ./...
-
 build:
 	go build ./...
-
 demo:
 	go run ./cmd/demo
-
-bench:
-	go test ./lru ./lfu -bench . -benchmem
-
-check: test race vet build
+gui:
+	go run ./cmd/gui

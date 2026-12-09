@@ -1,269 +1,283 @@
-// Package lfu implements a Least Frequently Used cache with LRU tie-breaking.
+// Package lfu implements Least Frequently Used eviction with LRU tie-breaking.
 package lfu
 
 import (
+	"container/list"
 	"errors"
-	"sort"
+	"sync"
 )
 
-var ErrInvalidCapacity = errors.New("cache capacity must be greater than zero")
+var ErrInvalidCapacity = errors.New("capacity must be greater than zero")
 
-type Entry[K comparable, V any] struct {
-	Key   K
-	Value V
+type Item[K comparable, V any] struct {
+	Key       K      `json:"key"`
+	Value     V      `json:"value"`
+	Frequency uint64 `json:"frequency"`
 }
-type Stats struct {
-	Hits, Misses, Evictions uint64
-	HitRate                 float64
-}
-
 type node[K comparable, V any] struct {
-	key        K
-	value      V
-	freq       uint64
-	prev, next *node[K, V]
-	bucket     *bucket[K, V]
+	key   K
+	value V
+	freq  uint64
+	el    *list.Element
 }
 type bucket[K comparable, V any] struct {
-	freq        uint64
-	front, back *node[K, V] // oldest -> newest within this frequency
-	len         int
+	freq      uint64
+	items     *list.List
+	orderNode *list.Element
 }
-
-func (b *bucket[K, V]) pushBack(n *node[K, V]) {
-	n.prev = b.back
-	n.next = nil
-	n.bucket = b
-	if b.back == nil {
-		b.front = n
-	} else {
-		b.back.next = n
-	}
-	b.back = n
-	b.len++
-}
-func (b *bucket[K, V]) remove(n *node[K, V]) {
-	if n.prev == nil {
-		b.front = n.next
-	} else {
-		n.prev.next = n.next
-	}
-	if n.next == nil {
-		b.back = n.prev
-	} else {
-		n.next.prev = n.prev
-	}
-	n.prev = nil
-	n.next = nil
-	n.bucket = nil
-	b.len--
-}
-
 type Cache[K comparable, V any] struct {
+	mu                      sync.Mutex
 	capacity                int
 	items                   map[K]*node[K, V]
 	buckets                 map[uint64]*bucket[K, V]
-	minFreq                 uint64
+	freqOrder               *list.List
+	min                     uint64
 	hits, misses, evictions uint64
 }
 
-func New[K comparable, V any](capacity int) (*Cache[K, V], error) {
-	if capacity <= 0 {
+func New[K comparable, V any](cap int) (*Cache[K, V], error) {
+	if cap <= 0 {
 		return nil, ErrInvalidCapacity
 	}
-	return &Cache[K, V]{capacity: capacity, items: make(map[K]*node[K, V], capacity), buckets: make(map[uint64]*bucket[K, V])}, nil
+	return &Cache[K, V]{capacity: cap, items: map[K]*node[K, V]{}, buckets: map[uint64]*bucket[K, V]{}, freqOrder: list.New()}, nil
 }
-func (c *Cache[K, V]) Capacity() int { return c.capacity }
-func (c *Cache[K, V]) Len() int      { return len(c.items) }
+func (c *Cache[K, V]) Len() int      { c.mu.Lock(); defer c.mu.Unlock(); return len(c.items) }
+func (c *Cache[K, V]) Capacity() int { c.mu.Lock(); defer c.mu.Unlock(); return c.capacity }
 func (c *Cache[K, V]) touch(n *node[K, V]) {
-	old := n.bucket
-	old.remove(n)
-	if old.len == 0 {
-		delete(c.buckets, old.freq)
-		if c.minFreq == old.freq {
-			c.recomputeMin()
-		}
+	oldBucket := c.buckets[n.freq]
+	nextFreq := n.freq + 1
+	nextBucket := c.buckets[nextFreq]
+	if nextBucket == nil {
+		nextBucket = &bucket[K, V]{freq: nextFreq, items: list.New()}
+		// Frequencies are consecutive for this node's transition, so insert the
+		// new bucket immediately after its old bucket in the sorted frequency list.
+		nextBucket.orderNode = c.freqOrder.InsertAfter(nextBucket, oldBucket.orderNode)
+		c.buckets[nextFreq] = nextBucket
 	}
-	n.freq++
-	next := c.buckets[n.freq]
-	if next == nil {
-		next = &bucket[K, V]{freq: n.freq}
-		c.buckets[n.freq] = next
+	oldBucket.items.Remove(n.el)
+	if oldBucket.items.Len() == 0 {
+		delete(c.buckets, n.freq)
+		c.freqOrder.Remove(oldBucket.orderNode)
 	}
-	next.pushBack(n)
-	if c.minFreq == 0 || n.freq < c.minFreq {
-		c.minFreq = n.freq
+	n.freq = nextFreq
+	n.el = nextBucket.items.PushBack(n)
+	c.updateMin()
+}
+func (c *Cache[K, V]) updateMin() {
+	if front := c.freqOrder.Front(); front != nil {
+		c.min = front.Value.(*bucket[K, V]).freq
+	} else {
+		c.min = 0
 	}
 }
-func (c *Cache[K, V]) Put(key K, value V) {
-	if n, ok := c.items[key]; ok {
-		n.value = value
-		c.touch(n)
-		return
-	}
-	if len(c.items) == c.capacity {
-		c.evict()
-	}
-	n := &node[K, V]{key: key, value: value, freq: 1}
-	b := c.buckets[1]
-	if b == nil {
-		b = &bucket[K, V]{freq: 1}
-		c.buckets[1] = b
-	}
-	b.pushBack(n)
-	c.items[key] = n
-	c.minFreq = 1
-}
-func (c *Cache[K, V]) Get(key K) (V, bool) {
-	n, ok := c.items[key]
+
+func (c *Cache[K, V]) Get(k K) (V, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n, ok := c.items[k]
 	if !ok {
 		c.misses++
-		var zero V
-		return zero, false
+		var z V
+		return z, false
 	}
 	c.hits++
 	c.touch(n)
 	return n.value, true
 }
-func (c *Cache[K, V]) Peek(key K) (V, bool) {
-	n, ok := c.items[key]
+func (c *Cache[K, V]) Put(k K, v V) (K, V, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if n, ok := c.items[k]; ok {
+		n.value = v
+		c.touch(n)
+		var a K
+		var b V
+		return a, b, false
+	}
+	var ek K
+	var ev V
+	did := false
+	if len(c.items) == c.capacity {
+		b := c.freqOrder.Front().Value.(*bucket[K, V])
+		el := b.items.Front()
+		n := el.Value.(*node[K, V])
+		ek, ev, did = n.key, n.value, true
+		b.items.Remove(el)
+		delete(c.items, n.key)
+		if b.items.Len() == 0 {
+			delete(c.buckets, b.freq)
+			c.freqOrder.Remove(b.orderNode)
+		}
+		c.evictions++
+	}
+	n := &node[K, V]{key: k, value: v, freq: 1}
+	b := c.buckets[1]
+	if b == nil {
+		b = &bucket[K, V]{freq: 1, items: list.New()}
+		b.orderNode = c.freqOrder.PushFront(b)
+		c.buckets[1] = b
+	}
+	n.el = b.items.PushBack(n)
+	c.items[k] = n
+	c.updateMin()
+	return ek, ev, did
+}
+func (c *Cache[K, V]) Remove(k K) (V, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n, ok := c.items[k]
+	if !ok {
+		var z V
+		return z, false
+	}
+	b := c.buckets[n.freq]
+	b.items.Remove(n.el)
+	if b.items.Len() == 0 {
+		delete(c.buckets, n.freq)
+		c.freqOrder.Remove(b.orderNode)
+		c.updateMin()
+	}
+	delete(c.items, k)
+	return n.value, true
+}
+func (c *Cache[K, V]) Resize(cap int) error {
+	if cap <= 0 {
+		return ErrInvalidCapacity
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.capacity = cap
+	for len(c.items) > cap {
+		b := c.freqOrder.Front().Value.(*bucket[K, V])
+		n := b.items.Front().Value.(*node[K, V])
+		b.items.Remove(n.el)
+		delete(c.items, n.key)
+		if b.items.Len() == 0 {
+			delete(c.buckets, b.freq)
+			c.freqOrder.Remove(b.orderNode)
+			c.updateMin()
+		}
+		c.evictions++
+	}
+	return nil
+}
+func (c *Cache[K, V]) Clear() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.items = map[K]*node[K, V]{}
+	c.buckets = map[uint64]*bucket[K, V]{}
+	c.freqOrder.Init()
+	c.min = 0
+}
+func (c *Cache[K, V]) Snapshot() []Item[K, V] {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]Item[K, V], 0, len(c.items))
+	for bucketNode := c.freqOrder.Front(); bucketNode != nil; bucketNode = bucketNode.Next() {
+		b := bucketNode.Value.(*bucket[K, V])
+		for e := b.items.Front(); e != nil; e = e.Next() {
+			n := e.Value.(*node[K, V])
+			out = append(out, Item[K, V]{n.key, n.value, n.freq})
+		}
+	}
+	return out
+}
+
+type Stats struct {
+	Hits      uint64 `json:"hits"`
+	Misses    uint64 `json:"misses"`
+	Evictions uint64 `json:"evictions"`
+}
+
+func (c *Cache[K, V]) Stats() Stats {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return Stats{c.hits, c.misses, c.evictions}
+}
+
+// Peek reads a value without increasing its frequency.
+func (c *Cache[K, V]) Peek(k K) (V, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n, ok := c.items[k]
 	if !ok {
 		var zero V
 		return zero, false
 	}
 	return n.value, true
 }
-func (c *Cache[K, V]) Contains(key K) bool { _, ok := c.items[key]; return ok }
-func (c *Cache[K, V]) evict() (Entry[K, V], bool) {
-	b := c.buckets[c.minFreq]
-	if b == nil || b.front == nil {
-		var zero Entry[K, V]
-		return zero, false
-	}
-	n := b.front
-	result := Entry[K, V]{Key: n.key, Value: n.value}
-	b.remove(n)
-	delete(c.items, n.key)
-	c.evictions++
-	if b.len == 0 {
-		delete(c.buckets, b.freq)
-		if c.minFreq == b.freq {
-			c.recomputeMin()
-		}
-	}
-	return result, true
+
+func (c *Cache[K, V]) Contains(k K) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, ok := c.items[k]
+	return ok
 }
-func (c *Cache[K, V]) RemoveOldest() (Entry[K, V], bool) { return c.evict() }
-func (c *Cache[K, V]) Remove(key K) bool {
-	n, ok := c.items[key]
-	if !ok {
-		return false
-	}
-	b := n.bucket
-	b.remove(n)
-	delete(c.items, key)
-	if b.len == 0 {
-		delete(c.buckets, b.freq)
-		if c.minFreq == b.freq {
-			c.recomputeMin()
-		}
-	}
-	return true
-}
-func (c *Cache[K, V]) recomputeMin() {
-	c.minFreq = 0
-	for f := range c.buckets {
-		if c.minFreq == 0 || f < c.minFreq {
-			c.minFreq = f
-		}
-	}
-}
-func (c *Cache[K, V]) Resize(capacity int) error {
-	if capacity <= 0 {
-		return ErrInvalidCapacity
-	}
-	c.capacity = capacity
-	for len(c.items) > capacity {
-		c.evict()
-	}
-	return nil
-}
-func (c *Cache[K, V]) Clear() {
-	c.items = make(map[K]*node[K, V], c.capacity)
-	c.buckets = make(map[uint64]*bucket[K, V])
-	c.minFreq = 0
-	c.hits = 0
-	c.misses = 0
-	c.evictions = 0
-}
-func (c *Cache[K, V]) Items() []Entry[K, V] {
-	out := make([]Entry[K, V], 0, len(c.items))
-	// Sort by frequency ascending, then recency oldest-to-newest.
-	freqs := make([]uint64, 0, len(c.buckets))
-	for f := range c.buckets {
-		freqs = append(freqs, f)
-	}
-	sort.Slice(freqs, func(i, j int) bool { return freqs[i] < freqs[j] })
-	for _, f := range freqs {
-		for n := c.buckets[f].front; n != nil; n = n.next {
-			out = append(out, Entry[K, V]{Key: n.key, Value: n.value})
-		}
-	}
-	return out
-}
-func (c *Cache[K, V]) Statistics() Stats {
+
+func (c *Cache[K, V]) HitRate() float64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	total := c.hits + c.misses
-	var rate float64
-	if total > 0 {
-		rate = float64(c.hits) / float64(total) * 100
+	if total == 0 {
+		return 0
 	}
-	return Stats{Hits: c.hits, Misses: c.misses, Evictions: c.evictions, HitRate: rate}
+	return float64(c.hits) / float64(total) * 100
 }
+
+// Validate checks bucket membership, frequency consistency, and capacity invariants.
 func (c *Cache[K, V]) Validate() error {
-	if c.capacity <= 0 {
-		return errors.New("invalid capacity")
-	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	count := 0
 	min := uint64(0)
-	for f, b := range c.buckets {
-		if b.len == 0 {
-			return errors.New("empty frequency bucket retained")
+	previous := uint64(0)
+	seen := make(map[K]bool, len(c.items))
+	bucketCount := 0
+	for e := c.freqOrder.Front(); e != nil; e = e.Next() {
+		b, ok := e.Value.(*bucket[K, V])
+		if !ok || b == nil {
+			return errors.New("invalid frequency list entry")
 		}
-		if min == 0 || f < min {
-			min = f
+		if b.orderNode != e || b.items == nil || b.items.Len() == 0 {
+			return errors.New("invalid or empty frequency bucket")
 		}
-		var prev *node[K, V]
-		local := 0
-		for n := b.front; n != nil; n = n.next {
-			if n.prev != prev || n.bucket != b || n.freq != f {
-				return errors.New("broken frequency-list links")
+		if previous != 0 && b.freq <= previous {
+			return errors.New("frequency buckets are not strictly ordered")
+		}
+		previous = b.freq
+		if c.buckets[b.freq] != b {
+			return errors.New("frequency map points to wrong bucket")
+		}
+		if min == 0 {
+			min = b.freq
+		}
+		bucketCount++
+		for item := b.items.Front(); item != nil; item = item.Next() {
+			n, ok := item.Value.(*node[K, V])
+			if !ok || n == nil {
+				return errors.New("invalid cache node")
 			}
-			mapped, ok := c.items[n.key]
-			if !ok || mapped != n {
-				return errors.New("bucket node missing from map")
+			if n.freq != b.freq {
+				return errors.New("node frequency does not match bucket")
 			}
-			prev = n
-			local++
+			if seen[n.key] {
+				return errors.New("duplicate key across buckets")
+			}
+			seen[n.key] = true
+			if c.items[n.key] != n {
+				return errors.New("key map points to wrong node")
+			}
 			count++
-			if local > len(c.items) {
-				return errors.New("cycle detected")
-			}
-		}
-		if prev != b.back || local != b.len {
-			return errors.New("bucket length mismatch")
 		}
 	}
-	if count != len(c.items) {
-		return errors.New("map/bucket count mismatch")
+	if bucketCount != len(c.buckets) || count != len(c.items) {
+		return errors.New("map/list size mismatch")
 	}
-	if count > c.capacity {
+	if len(c.items) > c.capacity {
 		return errors.New("cache exceeds capacity")
 	}
-	if count > 0 && min != c.minFreq {
-		return errors.New("minimum frequency is incorrect")
-	}
-	if count == 0 && c.minFreq != 0 {
-		return errors.New("empty cache must have min frequency zero")
+	if min != c.min {
+		return errors.New("minimum frequency tracker is inconsistent")
 	}
 	return nil
 }

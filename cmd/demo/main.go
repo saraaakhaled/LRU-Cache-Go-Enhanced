@@ -3,113 +3,92 @@ package main
 import (
 	"bufio"
 	"fmt"
+	"lru-cache-library/lru"
 	"os"
 	"strconv"
 	"strings"
-
-	"lru-cache-library/lfu"
-	"lru-cache-library/lru"
 )
 
 func main() {
-	reader := bufio.NewScanner(os.Stdin)
-	cache, _ := lru.New[string, string](3)
-	fmt.Println("LRU Cache interactive demo (Go)")
-	fmt.Println("Type 'help' to see commands.")
+	c := lru.MustNew[string, string](3)
+	s := bufio.NewScanner(os.Stdin)
+	fmt.Println("LRU Cache Demo — type help for commands")
 	for {
 		fmt.Print("lru> ")
-		if !reader.Scan() {
+		if !s.Scan() {
 			return
 		}
-		parts := strings.Fields(reader.Text())
-		if len(parts) == 0 {
+		p := strings.Fields(s.Text())
+		if len(p) == 0 {
 			continue
 		}
-		switch strings.ToLower(parts[0]) {
+		switch strings.ToLower(p[0]) {
 		case "help":
-			fmt.Println("put <key> <value> | get <key> | peek <key> | delete <key> | resize <n> | list | stats | clear | compare | exit")
+			fmt.Println("put KEY VALUE | get KEY | peek KEY | remove KEY | resize N | show | stats | clear | exit")
 		case "put":
-			if len(parts) < 3 {
-				fmt.Println("Usage: put <key> <value>")
+			if len(p) < 3 {
+				fmt.Println("usage: put KEY VALUE")
 				continue
 			}
-			cache.Put(parts[1], strings.Join(parts[2:], " "))
-			fmt.Println("Saved.")
-		case "get":
-			if len(parts) != 2 {
-				fmt.Println("Usage: get <key>")
-				continue
-			}
-			v, ok := cache.Get(parts[1])
+			k := p[1]
+			v := strings.Join(p[2:], " ")
+			ek, ev, ok := c.Put(k, v)
+			fmt.Println("stored", k, "=", v)
 			if ok {
-				fmt.Println("Value:", v)
-			} else {
-				fmt.Println("Cache miss.")
+				fmt.Println("evicted", ek, "=", ev)
 			}
-		case "peek":
-			if len(parts) != 2 {
-				fmt.Println("Usage: peek <key>")
+		case "get", "peek":
+			if len(p) != 2 {
+				fmt.Println("usage:", p[0], "KEY")
 				continue
 			}
-			v, ok := cache.Peek(parts[1])
+			var v string
+			var ok bool
+			if p[0] == "get" {
+				v, ok = c.Get(p[1])
+			} else {
+				v, ok = c.Peek(p[1])
+			}
 			if ok {
-				fmt.Println("Value:", v)
+				fmt.Println("value:", v)
 			} else {
-				fmt.Println("Not found.")
+				fmt.Println("cache miss")
 			}
-		case "delete":
-			if len(parts) != 2 {
-				fmt.Println("Usage: delete <key>")
+		case "remove":
+			if len(p) != 2 {
+				fmt.Println("usage: remove KEY")
 				continue
 			}
-			fmt.Println("Removed:", cache.Remove(parts[1]))
+			if v, ok := c.Remove(p[1]); ok {
+				fmt.Println("removed:", v)
+			} else {
+				fmt.Println("not found")
+			}
 		case "resize":
-			if len(parts) != 2 {
-				fmt.Println("Usage: resize <capacity>")
+			if len(p) != 2 {
+				fmt.Println("usage: resize N")
 				continue
 			}
-			n, err := strconv.Atoi(parts[1])
-			if err != nil {
-				fmt.Println("Capacity must be an integer.")
-				continue
-			}
-			if err := cache.Resize(n); err != nil {
-				fmt.Println(err)
+			n, e := strconv.Atoi(p[1])
+			if e != nil || c.Resize(n) != nil {
+				fmt.Println("capacity must be a positive integer")
 			} else {
-				fmt.Println("Capacity updated.")
+				fmt.Println("capacity:", n)
 			}
-		case "list":
-			for i, e := range cache.Items() {
-				fmt.Printf("%d. %s = %s\n", i+1, e.Key, e.Value)
-			}
-			if cache.Len() == 0 {
-				fmt.Println("(empty)")
+		case "show":
+			for _, x := range c.Snapshot() {
+				fmt.Printf("%s = %s\n", x.Key, x.Value)
 			}
 		case "stats":
-			s := cache.Statistics()
-			fmt.Printf("Size: %d/%d | Hits: %d | Misses: %d | Evictions: %d | Hit rate: %.2f%%\n", cache.Len(), cache.Capacity(), s.Hits, s.Misses, s.Evictions, s.HitRate)
+			st := c.Stats()
+			fmt.Printf("hits=%d misses=%d evictions=%d hit-rate=%.1f%%\n", st.Hits, st.Misses, st.Evictions, c.HitRate())
 		case "clear":
-			cache.Clear()
-			fmt.Println("Cache cleared.")
-		case "compare":
-			l, _ := lfu.New[string, string](3)
-			for _, k := range []string{"A", "B", "C"} {
-				l.Put(k, k)
-			}
-			l.Get("A")
-			l.Get("A")
-			l.Get("B")
-			l.Put("D", "D")
-			fmt.Println("LFU example after A,A,B accesses and inserting D:")
-			for _, e := range l.Items() {
-				fmt.Printf("%s=%s ", e.Key, e.Value)
-			}
-			fmt.Println()
+			c.Clear()
+			fmt.Println("cache cleared")
 		case "exit", "quit":
-			fmt.Println("Goodbye.")
 			return
 		default:
-			fmt.Println("Unknown command. Type 'help'.")
+			fmt.Println("unknown command; type help")
 		}
 	}
 }

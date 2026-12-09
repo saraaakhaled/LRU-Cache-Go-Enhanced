@@ -1,203 +1,208 @@
-// Package lru implements a fixed-capacity Least Recently Used cache.
+// Package lru implements a generic, concurrency-safe Least Recently Used cache.
+// The implementation uses a hash map plus a custom doubly linked list so Get,
+// Put, Remove and eviction are O(1) on average.
 package lru
 
 import (
 	"errors"
 	"fmt"
+	"lru-cache-library/internal/dlist"
+	"sync"
 )
 
-var ErrInvalidCapacity = errors.New("cache capacity must be greater than zero")
+var ErrInvalidCapacity = errors.New("capacity must be greater than zero")
 
-// Cache is not safe for concurrent use. Use SafeCache when sharing it between goroutines.
-type Cache[K comparable, V any] struct {
-	capacity  int
-	items     map[K]*node[K, V]
-	order     list[K, V]
-	hits      uint64
-	misses    uint64
-	evictions uint64
+type entry[K comparable, V any] struct {
+	key   K
+	value V
 }
-
-type Entry[K comparable, V any] struct {
-	Key   K
-	Value V
-}
-
 type Stats struct {
-	Hits      uint64
-	Misses    uint64
-	Evictions uint64
-	HitRate   float64
+	Hits      uint64 `json:"hits"`
+	Misses    uint64 `json:"misses"`
+	Evictions uint64 `json:"evictions"`
+	Sets      uint64 `json:"sets"`
+	Deletes   uint64 `json:"deletes"`
+}
+type Item[K comparable, V any] struct {
+	Key   K   `json:"key"`
+	Value V   `json:"value"`
+	Rank  int `json:"rank"`
+}
+type Cache[K comparable, V any] struct {
+	mu       sync.RWMutex
+	capacity int
+	items    map[K]*dlist.Node[entry[K, V]]
+	order    dlist.List[entry[K, V]]
+	stats    Stats
 }
 
 func New[K comparable, V any](capacity int) (*Cache[K, V], error) {
 	if capacity <= 0 {
 		return nil, ErrInvalidCapacity
 	}
-	return &Cache[K, V]{capacity: capacity, items: make(map[K]*node[K, V], capacity)}, nil
+	return &Cache[K, V]{capacity: capacity, items: make(map[K]*dlist.Node[entry[K, V]])}, nil
 }
-
-func (c *Cache[K, V]) Capacity() int { return c.capacity }
-func (c *Cache[K, V]) Len() int      { return len(c.items) }
-
-// Put inserts or updates an entry. A full cache evicts its LRU entry.
-func (c *Cache[K, V]) Put(key K, value V) {
-	if existing, ok := c.items[key]; ok {
-		existing.value = value
-		c.order.moveToBack(existing)
-		return
+func MustNew[K comparable, V any](capacity int) *Cache[K, V] {
+	c, e := New[K, V](capacity)
+	if e != nil {
+		panic(e)
 	}
-	if len(c.items) == c.capacity {
-		c.evictOldest()
-	}
-	entry := &node[K, V]{key: key, value: value}
-	c.order.pushBack(entry)
-	c.items[key] = entry
+	return c
 }
-
-func (c *Cache[K, V]) evictOldest() (Entry[K, V], bool) {
-	oldest := c.order.front
-	if oldest == nil {
-		var zero Entry[K, V]
-		return zero, false
-	}
-	result := Entry[K, V]{Key: oldest.key, Value: oldest.value}
-	c.order.remove(oldest)
-	delete(c.items, oldest.key)
-	c.evictions++
-	return result, true
-}
-
-// Get retrieves a value and makes a hit the most recently used entry.
+func (c *Cache[K, V]) Capacity() int { c.mu.RLock(); defer c.mu.RUnlock(); return c.capacity }
+func (c *Cache[K, V]) Len() int      { c.mu.RLock(); defer c.mu.RUnlock(); return len(c.items) }
 func (c *Cache[K, V]) Get(key K) (V, bool) {
-	entry, ok := c.items[key]
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n, ok := c.items[key]
 	if !ok {
-		c.misses++
-		var zero V
-		return zero, false
+		c.stats.Misses++
+		var z V
+		return z, false
 	}
-	c.hits++
-	c.order.moveToBack(entry)
-	return entry.value, true
+	c.order.MoveToBack(n)
+	c.stats.Hits++
+	return n.Value.value, true
 }
 
-// Peek reads a value without changing recency or hit/miss statistics.
+// Peek returns a value without changing recency or hit/miss counters.
 func (c *Cache[K, V]) Peek(key K) (V, bool) {
-	entry, ok := c.items[key]
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	n, ok := c.items[key]
 	if !ok {
-		var zero V
-		return zero, false
+		var z V
+		return z, false
 	}
-	return entry.value, true
+	return n.Value.value, true
 }
-
-// Contains checks existence without changing recency or statistics.
+func (c *Cache[K, V]) Put(key K, value V) (K, V, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.stats.Sets++
+	if n, ok := c.items[key]; ok {
+		n.Value.value = value
+		c.order.MoveToBack(n)
+		var zk K
+		var zv V
+		return zk, zv, false
+	}
+	var ek K
+	var ev V
+	did := false
+	if len(c.items) >= c.capacity {
+		old := c.order.Front()
+		e := old.Value
+		ek, ev, did = e.key, e.value, true
+		delete(c.items, e.key)
+		c.order.Remove(old)
+		c.stats.Evictions++
+	}
+	n := c.order.PushBack(entry[K, V]{key, value})
+	c.items[key] = n
+	return ek, ev, did
+}
+func (c *Cache[K, V]) Remove(key K) (V, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n, ok := c.items[key]
+	if !ok {
+		var z V
+		return z, false
+	}
+	v := n.Value.value
+	delete(c.items, key)
+	c.order.Remove(n)
+	c.stats.Deletes++
+	return v, true
+}
+func (c *Cache[K, V]) RemoveOldest() (K, V, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := c.order.Front()
+	if n == nil {
+		var k K
+		var v V
+		return k, v, false
+	}
+	e := n.Value
+	delete(c.items, e.key)
+	c.order.Remove(n)
+	c.stats.Deletes++
+	return e.key, e.value, true
+}
 func (c *Cache[K, V]) Contains(key K) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	_, ok := c.items[key]
 	return ok
 }
-
-// Remove deletes a key. It returns false when the key is absent.
-func (c *Cache[K, V]) Remove(key K) bool {
-	entry, ok := c.items[key]
-	if !ok {
-		return false
-	}
-	c.order.remove(entry)
-	delete(c.items, key)
-	return true
+func (c *Cache[K, V]) Clear() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.items = make(map[K]*dlist.Node[entry[K, V]])
+	c.order.Clear()
 }
-
-// RemoveOldest explicitly removes and returns the current LRU entry.
-func (c *Cache[K, V]) RemoveOldest() (Entry[K, V], bool) {
-	return c.evictOldest()
-}
-
-// Resize changes capacity and evicts LRU entries until the cache fits.
 func (c *Cache[K, V]) Resize(capacity int) error {
 	if capacity <= 0 {
 		return ErrInvalidCapacity
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.capacity = capacity
-	for len(c.items) > c.capacity {
-		c.evictOldest()
+	for len(c.items) > capacity {
+		n := c.order.Front()
+		e := n.Value
+		delete(c.items, e.key)
+		c.order.Remove(n)
+		c.stats.Evictions++
 	}
 	return nil
 }
 
-// Keys returns keys ordered from LRU to MRU.
-func (c *Cache[K, V]) Keys() []K {
-	keys := make([]K, 0, len(c.items))
-	for current := c.order.front; current != nil; current = current.next {
-		keys = append(keys, current.key)
+// Snapshot returns items ordered from least to most recently used.
+func (c *Cache[K, V]) Snapshot() []Item[K, V] {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	out := make([]Item[K, V], 0, len(c.items))
+	rank := 0
+	for n := c.order.Front(); n != nil; n = n.Next() {
+		e := n.Value
+		out = append(out, Item[K, V]{e.key, e.value, rank})
+		rank++
 	}
-	return keys
+	return out
 }
-
-// Items returns a detached snapshot ordered from LRU to MRU.
-func (c *Cache[K, V]) Items() []Entry[K, V] {
-	result := make([]Entry[K, V], 0, len(c.items))
-	for current := c.order.front; current != nil; current = current.next {
-		result = append(result, Entry[K, V]{Key: current.key, Value: current.value})
+func (c *Cache[K, V]) Stats() Stats { c.mu.RLock(); defer c.mu.RUnlock(); return c.stats }
+func (c *Cache[K, V]) HitRate() float64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	total := c.stats.Hits + c.stats.Misses
+	if total == 0 {
+		return 0
 	}
-	return result
+	return float64(c.stats.Hits) / float64(total) * 100
 }
 
-// Clear removes all entries and resets all usage counters.
-func (c *Cache[K, V]) Clear() {
-	c.items = make(map[K]*node[K, V], c.capacity)
-	c.order = list[K, V]{}
-	c.hits, c.misses, c.evictions = 0, 0, 0
-}
-
-func (c *Cache[K, V]) Statistics() Stats {
-	total := c.hits + c.misses
-	var rate float64
-	if total > 0 {
-		rate = float64(c.hits) / float64(total) * 100
-	}
-	return Stats{Hits: c.hits, Misses: c.misses, Evictions: c.evictions, HitRate: rate}
-}
-
-// Validate checks map/list consistency and all structural invariants in O(n).
+// Validate checks map/list consistency and capacity invariants; useful in tests and debugging.
 func (c *Cache[K, V]) Validate() error {
-	if c.capacity <= 0 {
-		return fmt.Errorf("invalid capacity: %d", c.capacity)
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if len(c.items) != c.order.Len() {
+		return fmt.Errorf("map/list size mismatch: %d != %d", len(c.items), c.order.Len())
 	}
-	if (c.order.front == nil) != (c.order.back == nil) {
-		return errors.New("front/back empty-state mismatch")
-	}
-	if c.order.front != nil && c.order.front.prev != nil {
-		return errors.New("front node has a previous pointer")
-	}
-	if c.order.back != nil && c.order.back.next != nil {
-		return errors.New("back node has a next pointer")
-	}
-	seen := make(map[*node[K, V]]bool, len(c.items))
-	count := 0
-	var previous *node[K, V]
-	for current := c.order.front; current != nil; current = current.next {
-		if seen[current] {
-			return errors.New("cycle detected")
+	seen := make(map[K]bool, len(c.items))
+	for n := c.order.Front(); n != nil; n = n.Next() {
+		e := n.Value
+		if seen[e.key] {
+			return errors.New("duplicate key in linked list")
 		}
-		if current.prev != previous {
-			return errors.New("broken previous pointer")
+		seen[e.key] = true
+		if c.items[e.key] != n {
+			return errors.New("map points to wrong linked-list node")
 		}
-		mapped, ok := c.items[current.key]
-		if !ok || mapped != current {
-			return errors.New("list node does not match map entry")
-		}
-		seen[current] = true
-		previous = current
-		count++
 	}
-	if previous != c.order.back {
-		return errors.New("last node does not match back")
-	}
-	if count != len(c.items) || count != c.order.len {
-		return errors.New("map/list length mismatch")
-	}
-	if count > c.capacity {
+	if len(c.items) > c.capacity {
 		return errors.New("cache exceeds capacity")
 	}
 	return nil

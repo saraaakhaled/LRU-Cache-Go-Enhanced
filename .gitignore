@@ -1,11 +1,7 @@
-/bin/
-/dist/
 *.exe
 *.test
 *.out
 coverage.out
-coverage.html
+.DS_Store
 .vscode/
 .idea/
-.DS_Store
-Thumbs.db
