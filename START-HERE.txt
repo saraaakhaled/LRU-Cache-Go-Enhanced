@@ -1,0 +1,38 @@
+LRU CACHE PROJECT - GO EDITION
+==============================
+
+1) Install Go 1.20 or newer:
+   https://go.dev/dl/
+
+2) Open PowerShell or Terminal in this folder.
+
+3) Run all checks:
+   go test ./...
+   go test -race ./...
+   go vet ./...
+   go build ./...
+
+4) Start the interactive demo:
+   go run ./cmd/demo
+
+5) Benchmark LRU vs LFU:
+   go test ./lru ./lfu -bench . -benchmem
+
+Interactive commands:
+   help
+   put <key> <value>
+   get <key>
+   peek <key>
+   delete <key>
+   resize <capacity>
+   list
+   stats
+   clear
+   compare
+   exit
+
+IMPORTANT:
+- The LRU and LFU algorithms are implemented manually in Go.
+- No C# source code or .NET dependency is included.
+- The base cache types are not concurrent-safe. Use lru.SafeCache for concurrent LRU access.
+- Read docs/STUDY_GUIDE_AR.md before the oral discussion.
